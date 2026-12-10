@@ -13,11 +13,22 @@ import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from functools import partial
+from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import AsyncMock, patch
+from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import Request
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
+from urllib.response import addinfourl
 from uuid import uuid4
 
 import aiohttp
@@ -116,15 +127,50 @@ def load_interrupts():
 
 
 class CatalogTests(unittest.TestCase):
-    def test_startup_executes_in_source_order_with_successful_catalog_responses(self):
+    def load_startup_catalog(self, make_opener):
         source = ROOT / "nodes.py"
         prefix = []
         for statement in ast.parse(source.read_text()).body:
-            if isinstance(statement, ast.ClassDef):
+            if isinstance(statement, ast.ClassDef) and statement.name == "BenpayVideo":
                 break
             if not isinstance(statement, (ast.Import, ast.ImportFrom)):
                 prefix.append(statement)
 
+        namespace = {
+            "__name__": "benpay_startup_test",
+            "logging": logging,
+            "asyncio": asyncio,
+            "json": json,
+            "os": os,
+            "re": re,
+            "Path": Path,
+            "aiohttp": aiohttp,
+            "BinaryIO": BinaryIO,
+            "HTTPError": HTTPError,
+            "HTTPMessage": HTTPMessage,
+            "HTTPRedirectHandler": HTTPRedirectHandler,
+            "Request": Request,
+            "build_opener": make_opener,
+            "urlparse": urlparse,
+            "ThreadPoolExecutor": ThreadPoolExecutor,
+            "tempfile": tempfile,
+            "TaskJournal": recovery.TaskJournal,
+            "IO": types.SimpleNamespace(NodeOutput=object),
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"BENFEN_GATEWAY": "https://gateway.example.com"}),
+        ):
+            namespace["folder_paths"] = types.SimpleNamespace(
+                get_user_directory=lambda: directory
+            )
+            exec(  # noqa: S102 - preserve real module initialization order.
+                compile(ast.Module(body=prefix, type_ignores=[]), str(source), "exec"),
+                namespace,
+            )
+        return namespace["VIDEO_SUPPLIER_CATALOG"], namespace["VIDEO_PROTOCOL_ROUTES"]
+
+    def test_startup_executes_in_source_order_with_successful_catalog_responses(self):
         def response(request, timeout):
             if request.full_url.endswith("/suppliers"):
                 payload = {
@@ -159,38 +205,50 @@ class CatalogTests(unittest.TestCase):
             stream.status = 200
             return stream
 
-        namespace = {
-            "__name__": "benpay_startup_test",
-            "logging": logging,
-            "asyncio": asyncio,
-            "json": json,
-            "os": os,
-            "re": re,
-            "Path": Path,
-            "aiohttp": aiohttp,
-            "Request": Request,
-            "urlopen": response,
-            "urlparse": urlparse,
-            "ThreadPoolExecutor": ThreadPoolExecutor,
-            "tempfile": tempfile,
-            "TaskJournal": recovery.TaskJournal,
-            "IO": types.SimpleNamespace(NodeOutput=object),
-        }
-        with tempfile.TemporaryDirectory() as directory:
-            namespace["folder_paths"] = types.SimpleNamespace(
-                get_user_directory=lambda: directory
-            )
-            exec(  # noqa: S102 - preserve real module initialization order.
-                compile(ast.Module(body=prefix, type_ignores=[]), str(source), "exec"),
-                namespace,
-            )
-        self.assertEqual(
-            namespace["VIDEO_SUPPLIER_CATALOG"]["doubao"][0]["model"], "test-video"
+        catalog, routes = self.load_startup_catalog(
+            lambda _: types.SimpleNamespace(open=response)
         )
-        self.assertEqual(
-            namespace["VIDEO_PROTOCOL_ROUTES"]["doubao"]["create"],
-            "https://example.com/create",
-        )
+        self.assertEqual(catalog["doubao"][0]["model"], "test-video")
+        self.assertEqual(routes["doubao"]["create"], "https://example.com/create")
+
+    def test_startup_rejects_redirects_from_both_gateway_endpoints(self):
+        def make_opener(handler, *, target, requested):
+            class RedirectingGateway(HTTPSHandler):
+                def https_open(self, request):
+                    requested.append(request.full_url)
+                    headers = HTTPMessage()
+                    headers["Location"] = target
+                    response = addinfourl(BytesIO(), headers, request.full_url, 302)
+                    response.msg = "Found"
+                    return response
+
+                http_open = https_open
+
+            return build_opener(handler, RedirectingGateway(), ProxyHandler({}))
+
+        for scheme in ("http", "https"):
+            with self.subTest(scheme=scheme):
+                requested = []
+                with self.assertLogs("benpay_startup_test", level="INFO") as logged:
+                    catalog, routes = self.load_startup_catalog(
+                        partial(
+                            make_opener,
+                            target=f"{scheme}://redirect.example.com/config",
+                            requested=requested,
+                        )
+                    )
+                self.assertCountEqual(
+                    requested,
+                    [
+                        "https://gateway.example.com/api/v1/benpay-ai/suppliers",
+                        "https://gateway.example.com/api/v1/benpay-ai/call-config",
+                    ],
+                )
+                self.assertEqual(catalog["doubao"][0]["model"], "doubao-seedance-2.0")
+                self.assertEqual(routes, {})
+                self.assertEqual(
+                    sum("response: HTTP 302" in line for line in logged.output), 2
+                )
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

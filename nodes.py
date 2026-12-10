@@ -6,10 +6,13 @@ import os
 import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
 from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
+from urllib.error import HTTPError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 import aiohttp
@@ -253,12 +256,37 @@ def _log_api_response(
     )
 
 
-def _fetch_supplier_catalog() -> dict[str, list[dict[str, str]]]:
-    request = Request(_supplier_request_url(), headers={"Accept": "application/json"})
+class _RejectGatewayRedirects(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: BinaryIO,
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _fetch_gateway_json(url: str) -> object:
+    request = Request(url, headers={"Accept": "application/json"})
+    opener = build_opener(_RejectGatewayRedirects())
     _log_api_request("GET", request.full_url)
-    with urlopen(request, timeout=SUPPLIER_REQUEST_TIMEOUT_SECONDS) as response:
+    try:
+        response = opener.open(request, timeout=SUPPLIER_REQUEST_TIMEOUT_SECONDS)
+    except HTTPError as error:
+        with error:
+            _log_api_response("GET", request.full_url, error.code, None)
+        raise
+    with response:
         payload = json.loads(response.read().decode("utf-8"))
         _log_api_response("GET", request.full_url, response.status, payload)
+    return payload
+
+
+def _fetch_supplier_catalog() -> dict[str, list[dict[str, str]]]:
+    payload = _fetch_gateway_json(_supplier_request_url())
     _ensure_success_response(payload, "suppliers")
     catalog = _parse_supplier_payload(payload)
     if not catalog:
@@ -267,13 +295,7 @@ def _fetch_supplier_catalog() -> dict[str, list[dict[str, str]]]:
 
 
 def _fetch_video_protocol_routes() -> dict[str, dict[str, str]]:
-    request = Request(
-        _call_config_request_url(), headers={"Accept": "application/json"}
-    )
-    _log_api_request("GET", request.full_url)
-    with urlopen(request, timeout=SUPPLIER_REQUEST_TIMEOUT_SECONDS) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-        _log_api_response("GET", request.full_url, response.status, payload)
+    payload = _fetch_gateway_json(_call_config_request_url())
     _ensure_success_response(payload, "call-config")
     data = payload.get("data") if isinstance(payload, dict) else None
     protocols = data.get("videoProtocols") if isinstance(data, dict) else None
