@@ -59,7 +59,8 @@ class TaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
 
         @asynccontextmanager
-        async def session(**_kwargs):
+        async def session(**options):
+            self.assertNotIn("headers", options)
             yield object()
 
         patcher = patch.object(aiohttp, "ClientSession", session)
@@ -399,14 +400,17 @@ class TaskRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     yield payload["body"]
 
                 @asynccontextmanager
-                async def response(*_args, **_kwargs):
+                async def response(url, **options):
+                    self.assertEqual(url, "https://example.com/video.mp4")
+                    self.assertNotIn("User-Agent", options.get("headers", {}))
                     yield types.SimpleNamespace(
                         status=200,
                         content=types.SimpleNamespace(iter_chunked=chunks),
                     )
 
                 @asynccontextmanager
-                async def session(**_kwargs):
+                async def session(**options):
+                    self.assertNotIn("headers", options)
                     yield types.SimpleNamespace(get=response)
 
                 with patch.object(aiohttp, "ClientSession", session):
@@ -1217,3 +1221,4 @@ class RequestPolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-query-token", "\n".join(logged.output))
             self.assertEqual(len(calls), 1)
             self.assertFalse(calls[0][1]["allow_redirects"])
+            self.assertNotIn("User-Agent", calls[0][1]["headers"])

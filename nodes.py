@@ -31,7 +31,40 @@ from .task_recovery import (
     node_recovery_scope,
 )
 
+
+def _release_user_agent(project_file: Path) -> str:
+    fallback = "vfoxvan/v1.0.0"
+    try:
+        metadata = project_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return fallback
+
+    project_table = re.search(
+        r"""^[ \t]*\[[ \t]*(?:project|"project"|'project')[ \t]*\]"""
+        r"[ \t]*(?:#[^\n]*)?$",
+        metadata,
+        re.MULTILINE,
+    )
+    if project_table is None:
+        return fallback
+
+    project = metadata[project_table.end() :]
+    next_table = re.search(r"^[ \t]*\[", project, re.MULTILINE)
+    if next_table is not None:
+        project = project[: next_table.start()]
+
+    version = re.search(
+        r"""^[ \t]*version[ \t]*=[ \t]*(['"])([0-9]+(?:\.[0-9]+){2})\1[ \t]*(?:#[^\n]*)?$""",
+        project,
+        re.MULTILINE,
+    )
+    if version is None:
+        return fallback
+    return f"vfoxvan/v{version[2]}"
+
+
 LOGGER = logging.getLogger(__name__)
+GATEWAY_USER_AGENT = _release_user_agent(Path(__file__).with_name("pyproject.toml"))
 
 POLL_INTERVAL_SECONDS = 5
 QUERY_RETRY_BASE_SECONDS = 1
@@ -79,12 +112,12 @@ def _supplier_cache_path() -> Path:
 
 def _supplier_request_url() -> str:
     gateway = os.getenv("BENFEN_GATEWAY", DEFAULT_BENFEN_GATEWAY)
-    return f"{_normalise_gateway_url(gateway)}/api/v1/benpay-ai/suppliers"
+    return f"{_normalise_gateway_url(gateway)}/api/v1/cli/suppliers"
 
 
 def _call_config_request_url() -> str:
     gateway = os.getenv("BENFEN_GATEWAY", DEFAULT_BENFEN_GATEWAY)
-    return f"{_normalise_gateway_url(gateway)}/api/v1/benpay-ai/call-config"
+    return f"{_normalise_gateway_url(gateway)}/api/v1/cli/call-config"
 
 
 def _read_supplier_cache() -> dict[str, list[dict[str, str]]]:
@@ -270,7 +303,9 @@ class _RejectGatewayRedirects(HTTPRedirectHandler):
 
 
 def _fetch_gateway_json(url: str) -> object:
-    request = Request(url, headers={"Accept": "application/json"})
+    request = Request(
+        url, headers={"Accept": "application/json", "User-Agent": GATEWAY_USER_AGENT}
+    )
     opener = build_opener(_RejectGatewayRedirects())
     _log_api_request("GET", request.full_url)
     try:

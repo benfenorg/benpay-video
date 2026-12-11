@@ -127,6 +127,34 @@ def load_interrupts():
 
 
 class CatalogTests(unittest.TestCase):
+    def test_user_agent_is_stable_for_each_release(self):
+        user_agent = load_node_functions("_release_user_agent")["_release_user_agent"]
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "pyproject.toml"
+            project.write_text('[project]\nversion = "1.0.1"\n', encoding="utf-8")
+            first = user_agent(project)
+            self.assertEqual(first, "vfoxvan/v1.0.1")
+            self.assertEqual(first, user_agent(project))
+            project.write_text(
+                '# [project]\n[ project ] # Release metadata\nversion = "1.0.2"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(user_agent(project), "vfoxvan/v1.0.2")
+
+    def test_user_agent_falls_back_when_release_version_is_unavailable(self):
+        user_agent = load_node_functions("_release_user_agent")["_release_user_agent"]
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "pyproject.toml"
+            self.assertEqual(user_agent(project), "vfoxvan/v1.0.0")
+            project.write_text('[project]\nversion = "invalid"\n', encoding="utf-8")
+            self.assertEqual(user_agent(project), "vfoxvan/v1.0.0")
+            project.write_bytes(b"\xff")
+            self.assertEqual(user_agent(project), "vfoxvan/v1.0.0")
+            project.write_text(
+                '[project]\nversion = "1.0.2" trailing\n', encoding="utf-8"
+            )
+            self.assertEqual(user_agent(project), "vfoxvan/v1.0.0")
+
     def load_startup_catalog(self, make_opener):
         source = ROOT / "nodes.py"
         prefix = []
@@ -138,6 +166,7 @@ class CatalogTests(unittest.TestCase):
 
         namespace = {
             "__name__": "benpay_startup_test",
+            "__file__": str(source),
             "logging": logging,
             "asyncio": asyncio,
             "json": json,
@@ -171,7 +200,10 @@ class CatalogTests(unittest.TestCase):
         return namespace["VIDEO_SUPPLIER_CATALOG"], namespace["VIDEO_PROTOCOL_ROUTES"]
 
     def test_startup_executes_in_source_order_with_successful_catalog_responses(self):
+        user_agents = []
+
         def response(request, timeout):
+            user_agents.append(request.get_header("User-agent"))
             if request.full_url.endswith("/suppliers"):
                 payload = {
                     "data": {
@@ -210,6 +242,9 @@ class CatalogTests(unittest.TestCase):
         )
         self.assertEqual(catalog["doubao"][0]["model"], "test-video")
         self.assertEqual(routes["doubao"]["create"], "https://example.com/create")
+        self.assertEqual(len(user_agents), 2)
+        self.assertRegex(user_agents[0], r"^vfoxvan/v[0-9]+(?:\.[0-9]+){2}$")
+        self.assertEqual(user_agents[0], user_agents[1])
 
     def test_startup_rejects_redirects_from_both_gateway_endpoints(self):
         def make_opener(handler, *, target, requested):
@@ -240,8 +275,8 @@ class CatalogTests(unittest.TestCase):
                 self.assertCountEqual(
                     requested,
                     [
-                        "https://gateway.example.com/api/v1/benpay-ai/suppliers",
-                        "https://gateway.example.com/api/v1/benpay-ai/call-config",
+                        "https://gateway.example.com/api/v1/cli/suppliers",
+                        "https://gateway.example.com/api/v1/cli/call-config",
                     ],
                 )
                 self.assertEqual(catalog["doubao"][0]["model"], "doubao-seedance-2.0")
